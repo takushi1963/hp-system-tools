@@ -1,17 +1,34 @@
+# adsb-portal.service
+#
+# HP ADS-B Portal API
+# Version : 2.3.1
+# Updated : 2025-12-14
+#
+# Notes:
+#  - Flask API bound to 127.0.0.1:5000
+#  - Reverse-proxy via lighttpd (/adsb)
+#  - Restart-safe / journal logging
+
 [Unit]
 Description=HP ADS-B Portal API
-After=network-online.target
-Wants=network-online.target
+After=network.target
 
 [Service]
 Type=simple
+User=root
 WorkingDirectory=/opt/adsb-portal
 ExecStart=/usr/bin/python3 /opt/adsb-portal/app.py
-Restart=always
-RestartSec=2
-# 外部公開しない（app.pyで127.0.0.1 bind）
-User=root
-Group=root
+
+Restart=on-failure
+RestartSec=3
+
+# Security / stability
+NoNewPrivileges=true
+PrivateTmp=true
+
+# Logging
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
