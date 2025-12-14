@@ -1,0 +1,21 @@
+# HP ADS-B Portal (lighttpd)
+# Version : 1.0.0
+# Updated : 2025-12-13
+#
+# /adsb/      -> static files
+# /adsb/api/* -> reverse proxy to Flask (127.0.0.1:5000)
+
+server.modules += ( "mod_alias", "mod_proxy" )
+
+# Static UI
+alias.url += (
+  "/adsb/" => "/opt/adsb-portal/static/"
+)
+
+# Reverse proxy for API (NOTE: path is preserved)
+proxy.server += (
+  "/adsb/api" => ((
+    "host" => "127.0.0.1",
+    "port" => 5000
+  ))
+)

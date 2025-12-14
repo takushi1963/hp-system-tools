@@ -1,0 +1,17 @@
+[Unit]
+Description=HP ADS-B Portal API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/adsb-portal
+ExecStart=/usr/bin/python3 /opt/adsb-portal/app.py
+Restart=always
+RestartSec=2
+# 外部公開しない（app.pyで127.0.0.1 bind）
+User=root
+Group=root
+
+[Install]
+WantedBy=multi-user.target
