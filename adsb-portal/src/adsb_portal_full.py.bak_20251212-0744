@@ -1,0 +1,873 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ADS-B Web Portal Full
+---------------------
+STATUS / METRICS / SIGNAL / RAW / SETTINGS をタブで切り替える
+ADS-B 統合監視ポータル（フル基本形）。
+
+ - HP Ubuntu 用を想定（ユーザー: taku）
+ - ポート: 5000
+ - readsb-exporter (Prometheus) から metrics 取得
+ - systemd / ポート / RTL-SDR / JSON mtime 等を health チェック
+
+Author  : ChatGPT
+Script  : adsb_portal_full.py
+Version : 2.0.0
+"""
+
+import os
+import time
+import socket
+import subprocess
+from datetime import datetime
+from flask import Flask, jsonify, render_template_string
+
+# -------------------------------------------------------
+# メタ情報
+# -------------------------------------------------------
+SCRIPT_NAME = "ADS-B Web Portal Full"
+SCRIPT_VERSION = "2.0.0"
+START_TIMESTAMP = datetime.now().isoformat()
+
+app = Flask(__name__)
+
+# -------------------------------------------------------
+# 設定（必要に応じて編集）
+# -------------------------------------------------------
+
+# Prometheus readsb-exporter の metrics URL
+PROMETHEUS_METRICS_URL = "http://localhost:9273/metrics"
+
+# readsb の JSON 出力ファイル候補
+READSB_JSON_PATHS = [
+    "/run/readsb/aircraft.json",
+    "/run/readsb/aircraft.json.gz",
+    "/run/readsb/aircraft.jsonl",
+]
+
+# readsb の設定ファイル（gain 抽出用）
+READSB_DEFAULT_FILE = "/etc/default/readsb"
+
+# チェック対象の systemd サービス
+SERVICE_CONFIG = [
+    {"id": "readsb",        "name_en": "readsb",        "name_ja": "デコーダ",          "systemd": "readsb"},
+    {"id": "fr24feed",      "name_en": "FR24",          "name_ja": "Flightradar24",     "systemd": "fr24feed"},
+    {"id": "adsbx",         "name_en": "ADSBx",         "name_ja": "ADS-B Exchange",    "systemd": "adsbexchange-feed"},
+    {"id": "adsbx_mlat",    "name_en": "ADSBx MLAT",    "name_ja": "ADS-B Exch MLAT",   "systemd": "adsbexchange-mlat"},
+    {"id": "adsbx_stats",   "name_en": "ADSBx Stats",   "name_ja": "ADS-B Exch Stats",  "systemd": "adsbexchange-stats"},
+    {"id": "airplaneslive", "name_en": "airplanes.live","name_ja": "airplanes.live",    "systemd": "airplaneslive-feed"},
+]
+
+# チェック対象ポート（localhost）
+PORTS_TO_CHECK = [30005, 30105, 31090, 8080]
+
+# -------------------------------------------------------
+# ユーティリティ関数
+# -------------------------------------------------------
+
+def run_cmd(cmd):
+    """サブプロセス実行の簡易ラッパ"""
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
+        return out.strip()
+    except subprocess.CalledProcessError as e:
+        return e.output.strip()
+    except Exception as e:
+        return str(e)
+
+
+def check_service(systemd_name):
+    """systemctl is-active でサービス状態を確認"""
+    cmd = ["systemctl", "is-active", systemd_name]
+    result = run_cmd(cmd).strip()
+    return result  # "active", "inactive", "failed", ...
+
+
+def check_port(port):
+    """localhost:port に TCP でつないで open/close を確認"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(0.2)
+    try:
+        sock.connect(("127.0.0.1", port))
+        sock.close()
+        return True
+    except Exception:
+        return False
+
+
+def get_cpu_temp():
+    """CPU 温度を /sys/class/thermal/... から取得"""
+    paths = [
+        "/sys/class/thermal/thermal_zone0/temp",
+        "/sys/class/thermal/thermal_zone1/temp",
+    ]
+    for p in paths:
+        if os.path.exists(p):
+            try:
+                with open(p) as f:
+                    t = int(f.read().strip()) / 1000.0
+                    return t
+            except Exception:
+                continue
+    return None
+
+
+def get_mem_info():
+    """MemTotal / MemAvailable から使用率を算出"""
+    mem_total = None
+    mem_available = None
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total = int(line.split()[1])  # kB
+                elif line.startswith("MemAvailable:"):
+                    mem_available = int(line.split()[1])
+        if mem_total and mem_available:
+            used = mem_total - mem_available
+            used_pct = used / mem_total * 100.0
+            return {
+                "total_kb": mem_total,
+                "used_kb": used,
+                "used_pct": used_pct,
+            }
+    except Exception:
+        pass
+    return None
+
+
+def get_readsb_json_mtime():
+    """readsb の JSON 出力ファイルの最新 mtime を取得"""
+    latest_mtime = None
+    latest_path = None
+    for path in READSB_JSON_PATHS:
+        if os.path.exists(path):
+            mtime = os.path.getmtime(path)
+            if latest_mtime is None or mtime > latest_mtime:
+                latest_mtime = mtime
+                latest_path = path
+    if latest_mtime is None:
+        return None
+    return {
+        "path": latest_path,
+        "mtime": latest_mtime,
+        "mtime_iso": datetime.fromtimestamp(latest_mtime).isoformat(),
+    }
+
+
+def get_rtl_sdr_info():
+    """lsusb で RTL-SDR (Realtek / RTL2832) をざっくり検出"""
+    out = run_cmd(["lsusb"])
+    found = False
+    lines = out.splitlines()
+    devices = []
+    for line in lines:
+        if "Realtek" in line or "RTL2832" in line or "RTL" in line:
+            found = True
+            devices.append(line.strip())
+    return {
+        "found": found,
+        "devices": devices,
+        "raw": out,
+    }
+
+
+def fetch_prometheus_metrics():
+    """
+    Prometheus metrics を curl -s で取得し、
+    「name value」の形式だけ辞書に詰める簡易パーサ。
+    """
+    cmd = ["curl", "-s", PROMETHEUS_METRICS_URL]
+    text = run_cmd(cmd)
+    metrics = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) == 2:
+            name, value = parts
+            try:
+                v = float(value)
+                metrics[name] = v
+            except ValueError:
+                continue
+    return metrics
+
+
+def parse_gain_from_readsb_default():
+    """readsb の設定ファイルから --gain の値を抜き出す"""
+    gain_value = None
+    try:
+        if os.path.exists(READSB_DEFAULT_FILE):
+            with open(READSB_DEFAULT_FILE) as f:
+                for line in f:
+                    if "RECEIVER_OPTIONS" in line and "--gain" in line:
+                        # 例: RECEIVER_OPTIONS="--device-type rtlsdr --gain -10 --ppm 0 ..."
+                        parts = line.split("--gain", 1)[1].strip()
+                        first = parts.split()[0]
+                        gain_value = first.strip().strip('"').strip("'")
+                        break
+    except Exception:
+        pass
+    return gain_value
+
+
+def evaluate_rssi_level(rssi_avg):
+    """
+    RSSI 平均値からゲイン最適度を判定（目安）
+    - だいたい -25〜-18 dBFS あたりを最適と見なす
+    """
+    if rssi_avg is None:
+        return {"level": "unknown", "emoji": "⚪", "comment": "RSSI 不明"}
+
+    # dBFS (負の値) を想定
+    if -25 <= rssi_avg <= -18:
+        return {"level": "good", "emoji": "🟢", "comment": "最適レベル"}
+    elif -35 <= rssi_avg < -25 or -18 < rssi_avg <= -10:
+        return {"level": "warn", "emoji": "🟡", "comment": "やや弱い/強い"}
+    else:
+        return {"level": "bad", "emoji": "🔴", "comment": "受信レベル要調整"}
+
+
+def pick_rssi_metric(metrics):
+    """
+    metrics から RSSI に関連しそうなキーを探す。
+    実際の /metrics を見て、名前が違えば調整する。
+    """
+    candidates = [k for k in metrics.keys() if "rssi" in k.lower()]
+    if not candidates:
+        return None, None
+    name = sorted(candidates)[0]
+    return name, metrics[name]
+
+
+# -------------------------------------------------------
+# API エンドポイント
+# -------------------------------------------------------
+
+@app.route("/api/health")
+def api_health():
+    """
+    STATUS タブ用：サービス状態 / ポート / CPU/MEM / JSON / RTL-SDR など。
+    """
+    services = []
+    for s in SERVICE_CONFIG:
+        st = check_service(s["systemd"])
+        if st == "active":
+            status = "ok"
+            emoji = "🟢"
+        elif st in ("activating", "deactivating"):
+            status = "warn"
+            emoji = "🟡"
+        else:
+            status = "bad"
+            emoji = "🔴"
+
+        services.append({
+            "id": s["id"],
+            "name_en": s["name_en"],
+            "name_ja": s["name_ja"],
+            "systemd": s["systemd"],
+            "state": st,
+            "status": status,
+            "emoji": emoji,
+        })
+
+    port_info = []
+    for p in PORTS_TO_CHECK:
+        opened = check_port(p)
+        port_info.append({
+            "port": p,
+            "open": opened,
+            "emoji": "🟢" if opened else "🔴",
+        })
+
+    cpu_temp = get_cpu_temp()
+    mem = get_mem_info()
+    json_m = get_readsb_json_mtime()
+    rtl = get_rtl_sdr_info()
+    gain = parse_gain_from_readsb_default()
+
+    return jsonify({
+        "services": services,
+        "ports": port_info,
+        "cpu_temp": cpu_temp,
+        "mem": mem,
+        "readsb_json": json_m,
+        "rtl_sdr": rtl,
+        "gain": gain,
+        "script_version": SCRIPT_VERSION,
+        "timestamp": time.time(),
+    })
+
+
+@app.route("/api/metrics")
+def api_metrics():
+    """
+    METRICS タブ用：readsb-exporter の metrics を取得して一部を要約。
+    実際の metrics 名は環境で違うので、あとでキー名を合わせてください。
+    """
+    metrics = fetch_prometheus_metrics()
+
+    # ▼▼▼ ここは実際の /metrics を見て書き換える場所 ▼▼▼
+    aircraft = metrics.get("readsb_aircraft_count", None)
+    msg_rate = metrics.get("readsb_messages_rate", None)
+    max_range = metrics.get("readsb_max_range_km", None)
+    mlat_sync = metrics.get("readsb_mlat_sync", None)
+    # ▲▲▲ ここはあとで調整 ▲▲▲
+
+    rssi_name, rssi_value = pick_rssi_metric(metrics)
+    rssi_eval = evaluate_rssi_level(rssi_value)
+
+    return jsonify({
+        "raw": metrics,
+        "aircraft": aircraft,
+        "messages_rate": msg_rate,
+        "max_range": max_range,
+        "mlat_sync": mlat_sync,
+        "rssi_metric_name": rssi_name,
+        "rssi_avg": rssi_value,
+        "rssi_evaluation": rssi_eval,
+        "script_version": SCRIPT_VERSION,
+        "timestamp": time.time(),
+    })
+
+
+@app.route("/api/signal")
+def api_signal():
+    """
+    SIGNAL タブ用：gain + RSSI 判定。
+    """
+    metrics = fetch_prometheus_metrics()
+    rssi_name, rssi_value = pick_rssi_metric(metrics)
+    rssi_eval = evaluate_rssi_level(rssi_value)
+    gain = parse_gain_from_readsb_default()
+    return jsonify({
+        "gain": gain,
+        "rssi_metric_name": rssi_name,
+        "rssi_avg": rssi_value,
+        "rssi_evaluation": rssi_eval,
+        "script_version": SCRIPT_VERSION,
+        "timestamp": time.time(),
+    })
+
+
+@app.route("/api/raw")
+def api_raw():
+    """
+    RAW タブ用：systemctl status などの生ログ。
+    必要に応じてサービスを追加可能。
+    """
+    out_readsb  = run_cmd(["systemctl", "status", "readsb", "--no-pager"])
+    out_fr24    = run_cmd(["systemctl", "status", "fr24feed", "--no-pager"])
+    out_adsbx   = run_cmd(["systemctl", "status", "adsbx-feed", "--no-pager"])
+    out_adsbx_m = run_cmd(["systemctl", "status", "adsbx-mlat", "--no-pager"])
+    out_airlive = run_cmd(["systemctl", "status", "airplaneslive-feed", "--no-pager"])
+
+    return jsonify({
+        "readsb_status": out_readsb,
+        "fr24_status": out_fr24,
+        "adsbx_status": out_adsbx,
+        "adsbx_mlat_status": out_adsbx_m,
+        "airplaneslive_status": out_airlive,
+        "script_version": SCRIPT_VERSION,
+        "timestamp": time.time(),
+    })
+
+
+# -------------------------------------------------------
+# メイン画面 HTML（タブ＋テーマ切替）
+# -------------------------------------------------------
+
+HTML_TEMPLATE = r"""
+<!doctype html>
+<html lang="ja" class="theme-dark">
+  <head>
+    <meta charset="utf-8">
+    <title>{{ script_name }} - v{{ script_version }}</title>
+    <style>
+      body.theme-dark {
+        background-color: #1e1e1e;
+        color: #f5f5f5;
+      }
+      body.theme-light {
+        background-color: #f8f9fa;
+        color: #212529;
+      }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      header {
+        background: #333;
+        color: #fff;
+        padding: 8px 12px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 0.9rem;
+      }
+      .tabs {
+        display: flex;
+        background: #444;
+        font-size: 0.9rem;
+      }
+      .tab {
+        padding: 8px 12px;
+        cursor: pointer;
+        border-right: 1px solid #555;
+      }
+      .tab.active {
+        background: #222;
+        font-weight: bold;
+      }
+      .container {
+        padding: 10px 12px;
+        font-size: 0.9rem;
+      }
+      .card {
+        border-radius: 4px;
+        border: 1px solid #555;
+        padding: 8px 10px;
+        margin-bottom: 10px;
+      }
+      .card-title {
+        font-weight: bold;
+        margin-bottom: 4px;
+        font-size: 0.95rem;
+      }
+      .row {
+        display: flex;
+        gap: 10px;
+      }
+      .col {
+        flex: 1;
+        min-width: 0;
+      }
+      ul {
+        padding-left: 1.2rem;
+      }
+      pre {
+        white-space: pre-wrap;
+        word-wrap: break-word;
+        font-size: 0.8rem;
+        margin: 0;
+      }
+      .status-badge {
+        font-size: 1.1rem;
+        margin-right: 4px;
+      }
+      .small-mono {
+        font-family: monospace;
+        font-size: 0.8rem;
+      }
+      .theme-button {
+        border-radius: 4px;
+        padding: 2px 8px;
+        border: 1px solid #ccc;
+        background: none;
+        color: inherit;
+        cursor: pointer;
+        font-size: 0.8rem;
+      }
+      .badge-pill {
+        border-radius: 999px;
+        padding: 2px 8px;
+        font-size: 0.75rem;
+        border: 1px solid #777;
+        margin-left: 6px;
+      }
+    </style>
+  </head>
+  <body class="theme-dark">
+    <header>
+      <div>
+        <div><b>{{ script_name }}</b> v{{ script_version }}</div>
+        <div style="font-size:0.8rem;">Start: {{ start_timestamp }}</div>
+      </div>
+      <div>
+        <button id="themeToggle" class="theme-button">Dark</button>
+      </div>
+    </header>
+
+    <div class="tabs" id="tabs">
+      <div class="tab active" data-target="status">STATUS / 状態</div>
+      <div class="tab" data-target="metrics">METRICS / 統計</div>
+      <div class="tab" data-target="signal">SIGNAL / 信号・ゲイン</div>
+      <div class="tab" data-target="raw">RAW / 生データ</div>
+      <div class="tab" data-target="settings">SETTINGS / 設定</div>
+    </div>
+
+    <div class="container">
+      <!-- STATUS -->
+      <div class="tab-pane" id="tab-status">
+        <div class="row">
+          <div class="col">
+            <div class="card">
+              <div class="card-title">サービス状態 / Services</div>
+              <div id="status-services">Loading...</div>
+            </div>
+            <div class="card">
+              <div class="card-title">ポート / Ports</div>
+              <div id="status-ports">Loading...</div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="card">
+              <div class="card-title">システム / System</div>
+              <div id="status-system">Loading...</div>
+            </div>
+            <div class="card">
+              <div class="card-title">RTL-SDR</div>
+              <div id="status-rtl">Loading...</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- METRICS -->
+      <div class="tab-pane" id="tab-metrics" style="display:none;">
+        <div class="row">
+          <div class="col">
+            <div class="card">
+              <div class="card-title">基本統計 / Basic</div>
+              <div id="metrics-basic">Loading...</div>
+            </div>
+            <div class="card">
+              <div class="card-title">RSSI / MLAT</div>
+              <div id="metrics-rssi">Loading...</div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="card">
+              <div class="card-title">metrics 一覧（抜粋）</div>
+              <div id="metrics-raw" class="small-mono">Loading...</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SIGNAL -->
+      <div class="tab-pane" id="tab-signal" style="display:none;">
+        <div class="row">
+          <div class="col">
+            <div class="card">
+              <div class="card-title">ゲイン / Gain</div>
+              <div id="signal-gain">Loading...</div>
+            </div>
+            <div class="card">
+              <div class="card-title">RSSI レベル / RSSI Level</div>
+              <div id="signal-rssi">Loading...</div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="card">
+              <div class="card-title">メモ / Note</div>
+              <div>
+                将来ここに RSSI のヒストグラムや
+                時系列グラフを追加できます。<br>
+                今は平均値＋判定ランプのみ表示しています。
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- RAW -->
+      <div class="tab-pane" id="tab-raw" style="display:none;">
+        <div class="card">
+          <div class="card-title">systemctl status logs</div>
+          <pre id="raw-content">Loading...</pre>
+        </div>
+      </div>
+
+      <!-- SETTINGS -->
+      <div class="tab-pane" id="tab-settings" style="display:none;">
+        <div class="card">
+          <div class="card-title">設定 / Configuration</div>
+          <ul>
+            <li>Prometheus URL: <code>{{ prom_url }}</code></li>
+            <li>readsb default: <code>{{ readsb_default }}</code></li>
+            <li>JSON paths:
+              <ul>
+              {% for p in json_paths %}
+                <li><code>{{ p }}</code></li>
+              {% endfor %}
+              </ul>
+            </li>
+          </ul>
+          <div style="font-size:0.8rem;">
+            スクリプト: {{ script_name }} v{{ script_version }}<br>
+            起動時刻: {{ start_timestamp }}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      // ===== テーマ切り替え =====
+      const body = document.body;
+      const themeBtn = document.getElementById("themeToggle");
+
+      function applyTheme(theme) {
+        if (theme === "light") {
+          body.classList.remove("theme-dark");
+          body.classList.add("theme-light");
+          themeBtn.textContent = "Light";
+        } else {
+          body.classList.remove("theme-light");
+          body.classList.add("theme-dark");
+          themeBtn.textContent = "Dark";
+        }
+        localStorage.setItem("adsb_theme", theme);
+      }
+
+      const savedTheme = localStorage.getItem("adsb_theme") || "dark";
+      applyTheme(savedTheme);
+
+      themeBtn.addEventListener("click", () => {
+        const current = body.classList.contains("theme-dark") ? "dark" : "light";
+        const next = (current === "dark") ? "light" : "dark";
+        applyTheme(next);
+      });
+
+      // ===== タブ切り替え =====
+      const tabs = document.querySelectorAll("#tabs .tab");
+      const panes = {
+        "status": document.getElementById("tab-status"),
+        "metrics": document.getElementById("tab-metrics"),
+        "signal": document.getElementById("tab-signal"),
+        "raw": document.getElementById("tab-raw"),
+        "settings": document.getElementById("tab-settings"),
+      };
+
+      tabs.forEach(tab => {
+        tab.addEventListener("click", () => {
+          tabs.forEach(t => t.classList.remove("active"));
+          tab.classList.add("active");
+
+          const target = tab.getAttribute("data-target");
+          Object.keys(panes).forEach(key => {
+            panes[key].style.display = (key === target) ? "block" : "none";
+          });
+        });
+      });
+
+      // ===== API fetch ラッパ =====
+      async function fetchJson(url) {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return await res.json();
+        } catch (e) {
+          return { error: e.toString() };
+        }
+      }
+
+      // ===== STATUS 更新 =====
+      async function updateStatus() {
+        const data = await fetchJson("/api/health");
+        const sv = document.getElementById("status-services");
+        const pt = document.getElementById("status-ports");
+        const sys = document.getElementById("status-system");
+        const rtl = document.getElementById("status-rtl");
+
+        if (data.error) {
+          sv.textContent = "Error: " + data.error;
+          pt.textContent = "Error";
+          sys.textContent = "Error";
+          rtl.textContent = "Error";
+          return;
+        }
+
+        // Services
+        let htmlSv = "<ul>";
+        (data.services || []).forEach(s => {
+          htmlSv += `<li>
+            <span class="status-badge">${s.emoji}</span>
+            <b>${s.name_en}</b> / ${s.name_ja}
+            <span style="font-size:0.75rem;color:#aaa;"> (${s.systemd})</span>
+            <span class="badge-pill">${s.state}</span>
+          </li>`;
+        });
+        htmlSv += "</ul>";
+        sv.innerHTML = htmlSv;
+
+        // Ports
+        let htmlPt = "<ul>";
+        (data.ports || []).forEach(p => {
+          htmlPt += `<li>Port ${p.port} <span class="status-badge">${p.emoji}</span></li>`;
+        });
+        htmlPt += "</ul>";
+        pt.innerHTML = htmlPt;
+
+        // System
+        let htmlSys = "<ul>";
+        if (data.cpu_temp !== null && data.cpu_temp !== undefined) {
+          htmlSys += `<li>CPU 温度: ${data.cpu_temp.toFixed(1)} °C</li>`;
+        }
+        if (data.mem) {
+          htmlSys += `<li>メモリ使用率: ${data.mem.used_pct.toFixed(1)} %</li>`;
+        }
+        if (data.readsb_json) {
+          htmlSys += `<li>readsb JSON: ${data.readsb_json.path}<br>
+            最終更新: ${data.readsb_json.mtime_iso}</li>`;
+        } else {
+          htmlSys += "<li>readsb JSON: 見つかりません</li>";
+        }
+        if (data.gain) {
+          htmlSys += `<li>Gain 設定値: ${data.gain}</li>`;
+        }
+        htmlSys += "</ul>";
+        sys.innerHTML = htmlSys;
+
+        // RTL-SDR
+        if (data.rtl_sdr) {
+          let r = data.rtl_sdr;
+          let emoji = r.found ? "🟢" : "🔴";
+          let devices = (r.devices || []).map(d => `<li>${d}</li>`).join("");
+          rtl.innerHTML = `
+            <p>状態: <span class="status-badge">${emoji}</span></p>
+            <ul>${devices}</ul>
+            <details><summary>lsusb raw</summary><pre>${r.raw}</pre></details>
+          `;
+        } else {
+          rtl.textContent = "情報なし";
+        }
+      }
+
+      // ===== METRICS 更新 =====
+      async function updateMetrics() {
+        const data = await fetchJson("/api/metrics");
+        const basic = document.getElementById("metrics-basic");
+        const rssi = document.getElementById("metrics-rssi");
+        const raw = document.getElementById("metrics-raw");
+
+        if (data.error) {
+          basic.textContent = "Error: " + data.error;
+          rssi.textContent = "Error";
+          raw.textContent = "Error";
+          return;
+        }
+
+        let htmlB = "<ul>";
+        if (data.aircraft !== null && data.aircraft !== undefined) {
+          htmlB += `<li>Aircraft 数: ${data.aircraft}</li>`;
+        }
+        if (data.messages_rate !== null && data.messages_rate !== undefined) {
+          htmlB += `<li>メッセージ/秒: ${data.messages_rate.toFixed(1)}</li>`;
+        }
+        if (data.max_range !== null && data.max_range !== undefined) {
+          htmlB += `<li>最大距離: ${data.max_range.toFixed(1)} (単位は metrics に依存)</li>`;
+        }
+        if (data.mlat_sync !== null && data.mlat_sync !== undefined) {
+          htmlB += `<li>MLAT 同期: ${data.mlat_sync}</li>`;
+        }
+        htmlB += "</ul>";
+        basic.innerHTML = htmlB;
+
+        const re = data.rssi_evaluation || {};
+        let htmlR = "<ul>";
+        if (data.rssi_metric_name) {
+          htmlR += `<li>RSSI metric: <code>${data.rssi_metric_name}</code></li>`;
+        }
+        if (data.rssi_avg !== null && data.rssi_avg !== undefined) {
+          htmlR += `<li>RSSI 平均: ${data.rssi_avg.toFixed(2)} dBFS</li>`;
+        }
+        htmlR += `<li>判定: ${re.emoji || ""} ${re.comment || ""}</li>`;
+        htmlR += "</ul>";
+        rssi.innerHTML = htmlR;
+
+        // raw metrics (一部だけ)
+        let lines = [];
+        for (const [k, v] of Object.entries(data.raw || {})) {
+          lines.push(`${k}: ${v}`);
+        }
+        lines.sort();
+        raw.textContent = lines.slice(0, 200).join("\\n");
+      }
+
+      // ===== SIGNAL 更新 =====
+      async function updateSignal() {
+        const data = await fetchJson("/api/signal");
+        const sg = document.getElementById("signal-gain");
+        const sr = document.getElementById("signal-rssi");
+
+        if (data.error) {
+          sg.textContent = "Error: " + data.error;
+          sr.textContent = "Error";
+          return;
+        }
+
+        let htmlG = "<ul>";
+        htmlG += `<li>readsb gain 設定値: <b>${data.gain || "不明"}</b></li>`;
+        htmlG += "</ul>";
+        sg.innerHTML = htmlG;
+
+        const re = data.rssi_evaluation || {};
+        let htmlR = "<ul>";
+        if (data.rssi_metric_name) {
+          htmlR += `<li>RSSI metric: <code>${data.rssi_metric_name}</code></li>`;
+        }
+        if (data.rssi_avg !== null && data.rssi_avg !== undefined) {
+          htmlR += `<li>RSSI 平均: ${data.rssi_avg.toFixed(2)} dBFS</li>`;
+        }
+        htmlR += `<li>判定: ${re.emoji || ""} ${re.comment || ""}</li>`;
+        htmlR += "</ul>";
+        sr.innerHTML = htmlR;
+      }
+
+      // ===== RAW 更新 =====
+      async function updateRaw() {
+        const data = await fetchJson("/api/raw");
+        const rc = document.getElementById("raw-content");
+        if (data.error) {
+          rc.textContent = "Error: " + data.error;
+          return;
+        }
+        let text = "";
+        text += "=== readsb.service ===\\n" + (data.readsb_status || "") + "\\n\\n";
+        text += "=== fr24feed.service ===\\n" + (data.fr24_status || "") + "\\n\\n";
+        text += "=== adsbx-feed.service ===\\n" + (data.adsbx_status || "") + "\\n\\n";
+        text += "=== adsbx-mlat.service ===\\n" + (data.adsbx_mlat_status || "") + "\\n\\n";
+        text += "=== airplaneslive-feed.service ===\\n" + (data.airplaneslive_status || "");
+        rc.textContent = text;
+      }
+
+      function refreshAll() {
+        updateStatus();
+        updateMetrics();
+        updateSignal();
+        updateRaw();
+      }
+
+      // 初回 & 周期更新
+      refreshAll();
+      setInterval(refreshAll, 5000);
+    </script>
+  </body>
+</html>
+"""
+
+
+@app.route("/")
+def index():
+    return render_template_string(
+        HTML_TEMPLATE,
+        script_name=SCRIPT_NAME,
+        script_version=SCRIPT_VERSION,
+        start_timestamp=START_TIMESTAMP,
+        prom_url=PROMETHEUS_METRICS_URL,
+        readsb_default=READSB_DEFAULT_FILE,
+        json_paths=READSB_JSON_PATHS,
+    )
+
+
+# -------------------------------------------------------
+# エントリポイント
+# -------------------------------------------------------
+if __name__ == "__main__":
+    # ポートは 5000 固定（他サービスと競合していない前提）
+    app.run(host="0.0.0.0", port=5000)

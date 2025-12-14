@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>バックアップスケジュール設定</title>
+<style>
+body { font-family: "Meiryo","sans-serif"; padding: 30px; background:#f4f4f4; }
+.card {
+    background:white; padding:20px; border-radius:12px;
+    width:400px; box-shadow:0 2px 5px rgba(0,0,0,0.2);
+}
+</style>
+</head>
+<body>
+<h1>バックアップスケジュール設定</h1>
+<div class="card">
+<form action="/backup/cron/set" method="post">
+    <label>実行時間：</label>
+    <select name="hour">
+        {% for h in range(0,24) %}
+        <option value="{{h}}">{{h}}時</option>
+        {% endfor %}
+    </select>
+    <br><br>
+
+    <label>頻度：</label>
+    <select name="freq">
+        <option value="daily">毎日</option>
+        <option value="weekly">毎週（日曜）</option>
+    </select>
+    <br><br>
+
+    <button type="submit">設定を保存</button>
+</form>
+</div>
+<p><a href="/">トップに戻る</a></p>
+</body>
+</html>

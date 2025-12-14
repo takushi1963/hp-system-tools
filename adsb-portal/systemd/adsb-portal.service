@@ -1,0 +1,11 @@
+[Unit]
+Description=HP ADS-B Portal API
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/adsb-portal/app.py
+Restart=always
+User=root
+
+[Install]
+WantedBy=multi-user.target

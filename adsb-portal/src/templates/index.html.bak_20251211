@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>ADS-B Portal</title>
+<style>
+body { font-family: Meiryo, sans-serif; padding: 30px; }
+.menu { margin:20px 0; }
+.menu li { margin:10px 0; }
+</style>
+</head>
+
+<body>
+<h1>ADS-B ポータル</h1>
+
+<ul class="menu">
+    <li><a href="/backup">バックアップステータス</a></li>
+    <li><a href="/backup/cron">バックアップスケジュール設定</a></li>
+    <li><a href="/static/docs/backup_manual.html" target="_blank">バックアップ完全ドキュメント</a></li>
+</ul>
+
+</body>
+</html>

@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ADS-B Web Portal Full
+=====================
+Version : 2.2.0
+Updated : 2025-12-11
+Author  : ChatGPT + takuカスタム
+
+概要
+----
+Ubuntu / OrangePi / Raspberry Pi 向けの ADS-B 統合監視ポータル。
+readsb / FR24 / ADSBx / airplanes.live / RTL-SDR / Prometheus metrics を
+Web GUI で一括表示する。
+
+本バージョン 2.2.0 の追加要素：
+--------------------------------
+A) Web UI のバージョン情報更新（v2.2.0）
+C) Snapshot 自動削除（MAX 10）※backup_rsync_fast.sh と連携
+D) adsb-portal.service のログ閲覧 API / UI を追加（/api/logs）
+
+依存サービス
+------------
+- readsb または readsb-protobuf
+- readsb-exporter（Prometheus exporter）
+- adsbexchange-feed / adsbexchange-mlat / stats
+- fr24feed
+- airplanes.live feed
+- backup_rsync_fast.sh（v6.1+）
+- systemd で adsb-portal.service を管理していること
+
+"""
+
+import os
+import time
+import socket
+import subprocess
+from datetime import datetime
+from flask import Flask, jsonify, render_template_string
+
+# -------------------------------------------------------
+# メタ情報
+# -------------------------------------------------------
+SCRIPT_NAME = "ADS-B Web Portal Full"
+SCRIPT_VERSION = "2.2.0"
+START_TIMESTAMP = datetime.now().isoformat()
+
+app = Flask(__name__)
+
+# -------------------------------------------------------
+# 設定
+# -------------------------------------------------------
+PROMETHEUS_METRICS_URL = "http://localhost:9273/metrics"
+
+READSB_JSON_PATHS = [
+    "/run/readsb/aircraft.json",
+    "/run/readsb/aircraft.json.gz",
+    "/run/readsb/aircraft.jsonl",
+]
+
+READSB_DEFAULT_FILE = "/etc/default/readsb"
+
+BACKUP_STATUS_JSON = "/run/backup_status.json"
+
+# チェック対象サービス
+SERVICE_CONFIG = [
+    {"id": "readsb",        "name_en": "readsb",        "name_ja": "デコーダ",          "systemd": "readsb"},
+    {"id": "fr24feed",      "name_en": "FR24",          "name_ja": "Flightradar24",     "systemd": "fr24feed"},
+    {"id": "adsbx",         "name_en": "ADSBx",         "name_ja": "ADS-B Exchange",    "systemd": "adsbexchange-feed"},
+    {"id": "adsbx_mlat",    "name_en": "ADSBx MLAT",    "name_ja": "ADS-B Exch MLAT",   "systemd": "adsbexchange-mlat"},
+    {"id": "adsbx_stats",   "name_en": "ADSBx Stats",   "name_ja": "ADS-B Exch Stats",  "systemd": "adsbexchange-stats"},
+    {"id": "airplaneslive", "name_en": "airplanes.live","name_ja": "airplanes.live",    "systemd": "airplaneslive-feed"},
+]
+
+# -------------------------------------------------------
+# ユーティリティ
+# -------------------------------------------------------
+
+def read_file(path):
+    try:
+        with open(path, "r") as f:
+            return f.read()
+    except:
+        return None
+
+
+def run_cmd(cmd):
+    try:
+        res = subprocess.check_output(cmd, shell=True, stderr=subprocess.STDOUT, text=True)
+        return res.strip()
+    except subprocess.CalledProcessError as e:
+        return e.output.strip()
+
+
+# -------------------------------------------------------
+# API: systemd 状態取得
+# -------------------------------------------------------
+def get_service_status(service):
+    out = run_cmd(f"systemctl is-active {service}")
+    if "active" in out:
+        return "active"
+    elif "inactive" in out:
+        return "inactive"
+    else:
+        return "failed"
+
+
+# -------------------------------------------------------
+# API: ポート状態
+# -------------------------------------------------------
+def check_port(port):
+    cmd = f"ss -tuln | grep :{port}"
+    out = run_cmd(cmd)
+    return "open" if out else "closed"
+
+
+# -------------------------------------------------------
+# API: JSON mtime
+# -------------------------------------------------------
+def get_readsb_json_info():
+    for p in READSB_JSON_PATHS:
+        if os.path.exists(p):
+            mtime = os.path.getmtime(p)
+            return {
+                "path": p,
+                "mtime": mtime,
+                "mtime_iso": datetime.fromtimestamp(mtime).isoformat()
+            }
+    return None
+
+
+# -------------------------------------------------------
+# API: RTL-SDR 情報
+# -------------------------------------------------------
+def get_rtl_info():
+    raw = run_cmd("lsusb")
+    found = "RTL2838" in raw or "Realtek" in raw
+    devices = [l for l in raw.split("\n") if ("Realtek" in l or "RTL" in l)]
+    return {
+        "found": found,
+        "devices": devices,
+        "raw": raw,
+    }
+
+
+# -------------------------------------------------------
+# API: Prometheus metrics
+# -------------------------------------------------------
+def parse_metrics():
+    raw = read_file("/run/metrics_cache.txt")  # 任意のキャッシュ位置（無ければ live）
+    if raw is None:
+        raw = run_cmd(f"curl -s {PROMETHEUS_METRICS_URL}")
+
+    metrics = {}
+    for line in raw.split("\n"):
+        if line.startswith("#"):
+            continue
+        if " " in line:
+            key, val = line.split(" ", 1)
+            try:
+                metrics[key] = float(val)
+            except:
+                metrics[key] = val
+
+    # 主な値
+    aircraft = metrics.get("readsb_aircraft_total", None)
+    msgs = metrics.get("readsb_messages_total", None)
+    rssi_avg = metrics.get("readsb_rssi_average", None)
+    max_range = metrics.get("readsb_distance_maximum", None)
+
+    # MLAT
+    mlat = metrics.get("readsb_mlat-sync", None)
+
+    # RSSI評価
+    rssi_eval = None
+    if rssi_avg is not None:
+        if rssi_avg > -18:
+            rssi_eval = {"emoji": "🟥", "comment": "強すぎ（減衰必要）"}
+        elif -18 >= rssi_avg > -30:
+            rssi_eval = {"emoji": "🟧", "comment": "強め"}
+        elif -30 >= rssi_avg > -40:
+            rssi_eval = {"emoji": "🟩", "comment": "理想的"}
+        elif -40 >= rssi_avg > -55:
+            rssi_eval = {"emoji": "🟨", "comment": "やや弱い"}
+        else:
+            rssi_eval = {"emoji": "🟥", "comment": "弱すぎ"}
+
+    return {
+        "raw": metrics,
+        "aircraft": aircraft,
+        "messages_rate": msgs,
+        "rssi_avg": rssi_avg,
+        "rssi_metric_name": "readsb_rssi_average",
+        "rssi_evaluation": rssi_eval,
+        "max_range": max_range,
+        "mlat_sync": mlat,
+    }
+
+
+# -------------------------------------------------------
+# API: readsb 設定（ゲイン）
+# -------------------------------------------------------
+def get_readsb_gain():
+    txt = read_file(READSB_DEFAULT_FILE)
+    if not txt:
+        return None
+    for l in txt.split("\n"):
+        if "GAIN" in l and "=" in l:
+            val = l.split("=")[1].strip().replace('"', "")
+            return val
+    return None
+
+
+# -------------------------------------------------------
+# API: backup_status.json 読み込み
+# -------------------------------------------------------
+@app.route("/api/backup")
+def api_backup():
+    if not os.path.exists(BACKUP_STATUS_JSON):
+        return jsonify({"error": "no status json"})
+    try:
+        import json
+        with open(BACKUP_STATUS_JSON, "r") as f:
+            return jsonify(json.load(f))
+    except Exception as e:
+        return jsonify({"error": str(e)})
+
+
+# -------------------------------------------------------
+# API: portal logs（adsb-portal.service）
+# -------------------------------------------------------
+@app.route("/api/logs")
+def api_logs():
+    log = run_cmd("journalctl -u adsb-portal.service -n 50 --no-pager")
+    return jsonify({"log": log})
+
+
+# -------------------------------------------------------
+# API: STATUS
+# -------------------------------------------------------
+@app.route("/api/status")
+def api_status():
+    services = {
+        s["id"]: get_service_status(s["systemd"])
+        for s in SERVICE_CONFIG
+    }
+
+    ports = [
+        {"port": 30005, "emoji": "🟢" if check_port(30005) == "open" else "🔴"},
+        {"port": 30105, "emoji": "🟢" if check_port(30105) == "open" else "🔴"},
+        {"port": 31090, "emoji": "🟢" if check_port(31090) == "open" else "🔴"},
+    ]
+
+    info = {
+        "cpu_temp": get_cpu_temp(),
+        "mem": get_mem_info(),
+        "readsb_json": get_readsb_json_info(),
+        "gain": get_readsb_gain(),
+    }
+
+    return jsonify({
+        "services": services,
+        "ports": ports,
+        "system": info,
+        "rtl_sdr": get_rtl_info(),
+    })
+
+
+# -------------------------------------------------------
+# 補助: CPU温度
+# -------------------------------------------------------
+def get_cpu_temp():
+    raw = run_cmd("cat /sys/class/thermal/thermal_zone0/temp")
+    try:
+        return float(raw) / 1000.0
+    except:
+        return None
+
+
+# メモリ情報
+def get_mem_info():
+    raw = run_cmd("free -m")
+    lines = raw.split("\n")
+    for l in lines:
+        if l.startswith("Mem:"):
+            parts = l.split()
+            total = float(parts[1])
+            used = float(parts[2])
+            pct = used / total * 100
+            return {"total": total, "used": used, "used_pct": pct}
+    return None
+
+
+# -------------------------------------------------------
+# API: METRICS
+# -------------------------------------------------------
+@app.route("/api/metrics")
+def api_metrics():
+    return jsonify(parse_metrics())
+
+
+# -------------------------------------------------------
+# API: SIGNAL (ゲイン + RSSI)
+# -------------------------------------------------------
+@app.route("/api/signal")
+def api_signal():
+    data = parse_metrics()
+    data["gain"] = get_readsb_gain()
+    return jsonify(data)
+
+
+# -------------------------------------------------------
+# API: RAW（systemd status）
+# -------------------------------------------------------
+@app.route("/api/raw")
+def api_raw():
+    return jsonify({
+        "readsb_status": run_cmd("systemctl status readsb --no-pager"),
+        "fr24_status": run_cmd("systemctl status fr24feed --no-pager"),
+        "adsbx_status": run_cmd("systemctl status adsbexchange-feed --no-pager"),
+        "adsbx_mlat_status": run_cmd("systemctl status adsbexchange-mlat --no-pager"),
+        "airplaneslive_status": run_cmd("systemctl status airplaneslive-feed --no-pager"),
+    })
+
+
+# -------------------------------------------------------
+# HTML Template（UI）
+# -------------------------------------------------------
+HTML_TEMPLATE = r"""
+<!doctype html>
+<html lang="ja" class="theme-dark">
+<head>
+<meta charset="utf-8">
+<title>{{ script_name }} - v{{ script_version }}</title>
+<style>
+body.theme-dark { background:#1e1e1e; color:#f5f5f5; }
+body.theme-light{ background:#f8f9fa; color:#212529; }
+body { margin:0; font-family:system-ui, sans-serif; }
+header {
+  background:#333; color:#fff; padding:8px 12px;
+  display:flex; justify-content:space-between; align-items:center;
+}
+.tabs{ display:flex; background:#444; }
+.tab{ padding:8px 12px; cursor:pointer; border-right:1px solid #555; }
+.tab.active{ background:#222; font-weight:bold; }
+.container{ padding:10px 12px; }
+.card{ border-radius:6px; border:1px solid #555; padding:8px 10px; margin-bottom:10px; }
+.card-title{ font-weight:bold; margin-bottom:4px; }
+pre{ white-space:pre-wrap; word-wrap:break-word; font-size:0.8rem; }
+.status-badge{ font-size:1.2rem; margin-right:4px; }
+.theme-button{
+  padding:2px 8px; border-radius:4px;
+  border:1px solid #ccc; background:none; color:inherit;
+}
+</style>
+</head>
+<body class="theme-dark">
+
+<header>
+  <div>
+    <div><b>{{ script_name }}</b> v{{ script_version }}</div>
+    <div style="font-size:0.8rem;">Start: {{ start_timestamp }}</div>
+  </div>
+  <button id="themeToggle" class="theme-button">Dark</button>
+</header>
+
+<div class="tabs">
+  <div class="tab active" data-target="status">STATUS / 状態</div>
+  <div class="tab" data-target="metrics">METRICS / 統計</div>
+  <div class="tab" data-target="signal">SIGNAL / 信号</div>
+  <div class="tab" data-target="raw">RAW / 生データ</div>
+  <div class="tab" data-target="backup">BACKUP / バックアップ</div>
+</div>
+
+<div class="container">
+
+<!-- STATUS -->
+<div class="tab-pane" id="tab-status">
+  <div class="card"><div class="card-title">サービス状態</div><div id="status-services">Loading...</div></div>
+  <div class="card"><div class="card-title">ポート</div><div id="status-ports">Loading...</div></div>
+  <div class="card"><div class="card-title">システム</div><div id="status-system">Loading...</div></div>
+  <div class="card"><div class="card-title">RTL-SDR</div><div id="status-rtl">Loading...</div></div>
+</div>
+
+<!-- METRICS -->
+<div class="tab-pane" id="tab-metrics" style="display:none;">
+  <div class="card"><div class="card-title">基本統計</div><div id="metrics-basic">Loading...</div></div>
+  <div class="card"><div class="card-title">RSSI</div><div id="metrics-rssi">Loading...</div></div>
+  <div class="card"><div class="card-title">Raw Metrics</div><pre id="metrics-raw">Loading...</pre></div>
+</div>
+
+<!-- SIGNAL -->
+<div class="tab-pane" id="tab-signal" style="display:none;">
+  <div class="card"><div class="card-title">Gain</div><div id="signal-gain">Loading...</div></div>
+  <div class="card"><div class="card-title">RSSI</div><div id="signal-rssi">Loading...</div></div>
+</div>
+
+<!-- RAW -->
+<div class="tab-pane" id="tab-raw" style="display:none;">
+  <div class="card"><div class="card-title">systemd status</div><pre id="raw-content">Loading...</pre></div>
+  <div class="card"><div class="card-title">Portal Logs (adsb-portal.service)</div><pre id="portal-logs">Loading...</pre></div>
+</div>
+
+<!-- BACKUP -->
+<div class="tab-pane" id="tab-backup" style="display:none;">
+  <div class="card"><div class="card-title">バックアップ状態</div><pre id="backup-status">Loading...</pre></div>
+</div>
+
+</div>
+
+<script>
+const tabs = document.querySelectorAll(".tab");
+const panes = document.querySelectorAll(".tab-pane");
+tabs.forEach(tab => {
+  tab.onclick = () => {
+    tabs.forEach(t => t.classList.remove("active"));
+    tab.classList.add("active");
+    panes.forEach(p => p.style.display = "none");
+    document.getElementById("tab-" + tab.dataset.target).style.display = "block";
+  }
+});
+
+// テーマ切替
+document.getElementById("themeToggle").onclick = () => {
+  const body = document.body;
+  if (body.classList.contains("theme-dark")) {
+    body.classList.replace("theme-dark", "theme-light");
+    themeToggle.textContent = "Light";
+  } else {
+    body.classList.replace("theme-light", "theme-dark");
+    themeToggle.textContent = "Dark";
+  }
+};
+
+// API fetch helper
+async function fetchJson(url) {
+  try {
+    const r = await fetch(url);
+    return await r.json();
+  } catch (e) {
+    return { error: e.toString() };
+  }
+}
+
+// STATUS
+async function updateStatus() {
+  const d = await fetchJson("/api/status");
+
+  // services
+  let s = "<ul>";
+  for (const [k,v] of Object.entries(d.services||{})) {
+    const icon = v==="active"?"🟢": v==="inactive"?"🟡":"🔴";
+    s += `<li>${k}: <span class='status-badge'>${icon}</span></li>`;
+  }
+  s += "</ul>";
+  status-services.innerHTML = s;
+
+  // ports
+  let p = "<ul>";
+  for (const x of d.ports||[]) {
+    p += `<li>${x.port}: ${x.emoji}</li>`;
+  }
+  p += "</ul>";
+  status-ports.innerHTML = p;
+
+  // system
+  let sys = "<ul>";
+  if (d.system.cpu_temp) sys += `<li>CPU温度: ${d.system.cpu_temp.toFixed(1)} °C</li>`;
+  if (d.system.mem) sys += `<li>メモリ使用率: ${d.system.mem.used_pct.toFixed(1)}%</li>`;
+  if (d.system.readsb_json)
+    sys += `<li>readsb JSON: ${d.system.readsb_json.path}<br>更新: ${d.system.readsb_json.mtime_iso}</li>`;
+  sys += `<li>Gain: ${d.system.gain || "不明"}</li>`;
+  sys += "</ul>";
+  status-system.innerHTML = sys;
+
+  // rtl
+  let rtl = d.rtl_sdr;
+  let r = rtl.found?"🟢":"🔴";
+  let html = `<p>状態: ${r}</p><ul>`;
+  (rtl.devices||[]).forEach(x => html += `<li>${x}</li>`);
+  html += `</ul><details><summary>lsusb raw</summary><pre>${rtl.raw}</pre></details>`;
+  status-rtl.innerHTML = html;
+}
+
+// METRICS
+async function updateMetrics() {
+  const d = await fetchJson("/api/metrics");
+
+  let b = "<ul>";
+  if (d.aircraft !== null) b += `<li>Aircraft: ${d.aircraft}</li>`;
+  if (d.messages_rate !== null) b += `<li>Msg/s: ${d.messages_rate.toFixed(1)}</li>`;
+  if (d.max_range !== null) b += `<li>Max Range: ${d.max_range.toFixed(1)}</li>`;
+  if (d.mlat_sync !== null) b += `<li>MLAT: ${d.mlat_sync}</li>`;
+  b += "</ul>";
+  metrics-basic.innerHTML = b;
+
+  let rssi = "<ul>";
+  if (d.rssi_avg!==null) rssi += `<li>RSSI平均: ${d.rssi_avg.toFixed(2)} dBFS</li>`;
+  if (d.rssi_evaluation) rssi += `<li>評価: ${d.rssi_evaluation.emoji} ${d.rssi_evaluation.comment}</li>`;
+  rssi += "</ul>";
+  metrics-rssi.innerHTML = rssi;
+
+  let raw = "";
+  for (const [k,v] of Object.entries(d.raw||{}))
+    raw += `${k}: ${v}\n`;
+  metrics-raw.textContent = raw;
+}
+
+// SIGNAL
+async function updateSignal() {
+  const d = await fetchJson("/api/signal");
+  signal-gain.innerHTML = `<ul><li>Gain: ${d.gain || "不明"}</li></ul>`;
+  let r = "<ul>";
+  if (d.rssi_avg) r += `<li>RSSI平均: ${d.rssi_avg.toFixed(2)}</li>`;
+  if (d.rssi_evaluation) r += `<li>${d.rssi_evaluation.emoji} ${d.rssi_evaluation.comment}</li>`;
+  r += "</ul>";
+  signal-rssi.innerHTML = r;
+}
+
+// RAW
+async function updateRaw() {
+  const d = await fetchJson("/api/raw");
+  raw-content.textContent =
+    "=== readsb ===\n" + d.readsb_status + "\n\n" +
+    "=== fr24 ===\n" + d.fr24_status + "\n\n" +
+    "=== adsbx ===\n" + d.adsbx_status + "\n\n" +
+    "=== mlat ===\n" + d.adsbx_mlat_status + "\n\n" +
+    "=== airplanes.live ===\n" + d.airplaneslive_status;
+
+  const log = await fetchJson("/api/logs");
+  portal-logs.textContent = log.log || "(no logs)";
+}
+
+// BACKUP
+async function updateBackup() {
+  const d = await fetchJson("/api/backup");
+  backup-status.textContent = JSON.stringify(d, null, 2);
+}
+
+function refreshAll() {
+  updateStatus();
+  updateMetrics();
+  updateSignal();
+  updateRaw();
+  updateBackup();
+}
+
+refreshAll();
+setInterval(refreshAll, 5000);
+
+</script>
+</body>
+</html>
+"""
+
+# -------------------------------------------------------
+# Flask エントリポイント
+# -------------------------------------------------------
+@app.route("/")
+def index():
+    return render_template_string(
+        HTML_TEMPLATE,
+        script_name=SCRIPT_NAME,
+        script_version=SCRIPT_VERSION,
+        start_timestamp=START_TIMESTAMP,
+    )
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000)
