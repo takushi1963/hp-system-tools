@@ -1,16 +1,30 @@
 # hp-system-tools
 
-HP (Ubuntu 24.04) 用 システム管理ツール一式  
-ADS-B / バックアップ / 復旧 を GitHub 管理する。
+HP ADS-B / Backup / System Tools
 
-## 方針
-- すべて全文書き換え
-- すべてバージョン番号管理
-- systemd / conf / script を含む
-- setup.sh で一発再現可能にする
+## Purpose
+- ADS-B 受信環境（readsb / adsbexchange / MLAT）
+- バックアップ（rsync / SMB）
+- 監視・診断（systemd / logs）
+を **再現可能** に管理する。
 
-## 構成
-- adsb-portal/ : ADS-B Web/API
-- backup/      : rsync / system backup
-- system/      : 初期セットアップ
-- restore/     : 復旧スクリプト
+## Environment
+- Host: HP PC
+- OS: Ubuntu 24.04
+- User: taku
+- Network: LAN (192.168.0.0/24)
+
+## Structure
+- adsb-portal/
+- backup/
+- systemd/
+- lighttpd/
+- restore/
+
+## Policy
+- すべてのスクリプトに Version / Updated / ChangeLog を入れる
+- 修正は全文書き換え
+- GitHub を正とする（本番は deploy）
+
+## Restore (Goal)
+Fresh OS → このリポジトリ → restore.sh → 完全復旧
